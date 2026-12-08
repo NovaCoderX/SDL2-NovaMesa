@@ -178,6 +178,25 @@ static int mywait(struct mywaitdata *data, Uint32 timeout)
     return (sigs & SIGBREAKF_CTRL_C) ? -1 : 0;
 }
 
+/* Pass a wakeup on to the next waiter.
+
+   SDL_SemPost() signals the first task in the wait list but leaves it there,
+   so if several posts land before that task gets to run they all signal the
+   same task and the other waiters are never woken (e.g. SDL_CondBroadcast()
+   with two waiters deadlocks). So whoever leaves the wait path, for whatever
+   reason, wakes the next waiter if a count is still left over. A spurious
+   wakeup is harmless: the waiter re-checks sem_value and waits again.
+
+   Must be called with sem->sem held, after the caller has removed itself
+   from the wait list. */
+static void wakenext(SDL_sem *sem)
+{
+    if (sem->sem_value > 0) {
+        struct waitnode *wn = (struct waitnode *)sem->waitlist.mlh_Head;
+        if (wn->node.mln_Succ) Signal(wn->task, wn->sigmask);
+    }
+}
+
 SDL_sem *SDL_CreateSemaphore(Uint32 initial_value)
 {
     SDL_sem *sem = (SDL_sem *)SDL_malloc(sizeof(*sem));
@@ -250,6 +269,10 @@ int SDL_SemWait(SDL_sem *sem)
     ObtainSemaphore(&sem->sem);
 
     while (sem->sem_value <= 0) {
+        /* SDL_DestroySemaphore() sets the value to -1 and wakes us: give up
+           rather than going back to sleep, or it would wait on us forever. */
+        if (sem->sem_value < 0) { retval = -1; break; }
+
         if (signal == -1) {
             wn.task   = FindTask(NULL);
             signal    = AllocSignal(-1);
@@ -269,6 +292,8 @@ int SDL_SemWait(SDL_sem *sem)
     }
 
     if (retval == 0) --sem->sem_value;
+
+    wakenext(sem);
 
     ReleaseSemaphore(&sem->sem);
     return retval;
@@ -291,6 +316,9 @@ int SDL_SemWaitTimeout(SDL_sem *sem, Uint32 timeout)
         ObtainSemaphore(&sem->sem);
 
         while (sem->sem_value <= 0) {
+            /* Semaphore being destroyed: see SDL_SemWait(). */
+            if (sem->sem_value < 0) { retval = -1; break; }
+
             if (signal == -1) {
                 wn.task   = FindTask(NULL);
                 signal    = AllocSignal(-1);
@@ -305,7 +333,10 @@ int SDL_SemWaitTimeout(SDL_sem *sem, Uint32 timeout)
             ObtainSemaphore(&sem->sem);
 
             if (retval < 0) break;
-            if (data.extramask == 0) { retval = SDL_MUTEX_TIMEDOUT; break; }
+            /* Timed out (no 'semaphore released' signal)? If a post landed
+               just as the timer fired, take it rather than leaving the count
+               behind: the while condition then lets us out. */
+            if (data.extramask == 0 && sem->sem_value <= 0) { retval = SDL_MUTEX_TIMEDOUT; break; }
         }
 
         if (signal != -1) {
@@ -314,6 +345,8 @@ int SDL_SemWaitTimeout(SDL_sem *sem, Uint32 timeout)
         }
 
         if (retval == 0) --sem->sem_value;
+
+        wakenext(sem);
 
         ReleaseSemaphore(&sem->sem);
     }

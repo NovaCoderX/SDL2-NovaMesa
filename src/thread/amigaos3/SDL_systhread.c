@@ -60,7 +60,15 @@ static ULONG RunThread(char *args __asm("a0"))
     /* Run the SDL thread — calls SetupThread, user function, cleanup */
     SDL_RunThread(thread);
 
-    /* Tell parent we are done */
+    /* Tell parent we are done.
+
+       Forbid() first: this code lives in the program's own hunks, and once
+       the parent sees the signal it may finish SDL_Quit() and exit, which
+       unloads them. With task switching off the parent can't run until we
+       have returned into the ROM process-exit code (any Wait() in there
+       breaks the Forbid(), but by then nothing of ours is left to run), so
+       we never execute freed code. */
+    Forbid();
     Signal(parent, 1L << sigBit);
 
     return 0;
@@ -133,7 +141,24 @@ int SDL_SYS_CreateThread(SDL_Thread *thread)
 
 void SDL_SYS_SetupThread(const char *name)
 {
-    /* Called from SDL_RunThread — nothing extra needed on OS3 */
+    /* Called from SDL_RunThread, in the new thread.
+
+       SDL's timer thread would otherwise run at its creator's priority
+       (normally 0), sharing time slices with a game main loop that
+       busy-waits. The timer.device signal then doesn't switch to it and
+       callbacks can run up to a whole exec quantum (~4 VBlanks) late. Raise
+       it above the main task, the same as the SDL 1.2 port: priority 1 by
+       default, or SDL_TIMER_PRIORITY. */
+    if (name && SDL_strcmp(name, "SDLTimer") == 0) {
+        int priority = 1;
+        const char *env = SDL_getenv("SDL_TIMER_PRIORITY");
+
+        if (env) {
+            priority = SDL_atoi(env);
+        }
+
+        SetTaskPri(FindTask(NULL), (BYTE)priority);
+    }
 }
 
 SDL_threadID SDL_ThreadID(void)
