@@ -24,10 +24,12 @@
 
 #include <proto/exec.h>
 #include <proto/timer.h>
+#include <exec/ports.h>
 #include <devices/timer.h>
 
 #include "SDL_timer.h"
 #include "SDL_os3timer_c.h"
+#include "../SDL_timer_c.h"   /* SDL_TicksInit/SDL_TicksQuit prototypes */
 
 /* The proto/timer.h inline stubs require this exact global symbol */
 struct Device *TimerBase = NULL;
@@ -41,12 +43,30 @@ static ULONG eclockFreq = 1;
 
 static SDL_bool started = SDL_FALSE;
 
-static struct MsgPort *timerPort = NULL;
+/* Reply port for the two shared requests. They never do any I/O themselves,
+   they only lend their io_Device/io_Unit to SDL_Delay() and the semaphore
+   timeouts (which reply to ports of their own), so this port needs no signal
+   bit: PA_IGNORE, no owning task. A CreateMsgPort() port would take a signal
+   bit from whichever task called SDL_TicksInit() (possibly a secondary
+   thread, via a first SDL_GetTicks64()), and SDL_TicksQuit() in the main
+   task would then free a bit it never allocated. */
+static struct MsgPort timerPort;
+
+static void OS3_InitTimerPort(void)
+{
+    SDL_memset(&timerPort, 0, sizeof(timerPort));
+    timerPort.mp_Node.ln_Type = NT_MSGPORT;
+    timerPort.mp_Flags        = PA_IGNORE;
+    timerPort.mp_SigTask      = NULL;
+    timerPort.mp_MsgList.lh_Head     = (struct Node *)&timerPort.mp_MsgList.lh_Tail;
+    timerPort.mp_MsgList.lh_Tail     = NULL;
+    timerPort.mp_MsgList.lh_TailPred = (struct Node *)&timerPort.mp_MsgList.lh_Head;
+}
 
 static SDL_bool OS3_OpenTimerReq(int index, ULONG unit)
 {
     timerReq[index] = (struct timerequest *)
-        CreateIORequest(timerPort, sizeof(struct timerequest));
+        CreateIORequest(&timerPort, sizeof(struct timerequest));
     if (!timerReq[index]) return SDL_FALSE;
 
     if (OpenDevice((CONST_STRPTR)TIMERNAME, unit, (struct IORequest *)timerReq[index], 0) != 0) {
@@ -62,11 +82,7 @@ void SDL_TicksInit(void)
 {
     if (started) return;
 
-    timerPort = CreateMsgPort();
-    if (!timerPort) {
-        SDL_SetError("Could not create timer message port");
-        return;
-    }
+    OS3_InitTimerPort();
 
     if (!OS3_OpenTimerReq(0, UNIT_VBLANK) ||
         !OS3_OpenTimerReq(1, UNIT_MICROHZ)) {
@@ -95,11 +111,6 @@ void SDL_TicksQuit(void)
             DeleteIORequest((struct IORequest *)timerReq[i]);
             timerReq[i] = NULL;
         }
-    }
-
-    if (timerPort) {
-        DeleteMsgPort(timerPort);
-        timerPort = NULL;
     }
 
     TimerBase = NULL;
