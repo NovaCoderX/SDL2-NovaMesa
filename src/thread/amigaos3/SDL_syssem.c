@@ -276,7 +276,7 @@ int SDL_SemWait(SDL_sem *sem)
         if (signal == -1) {
             wn.task   = FindTask(NULL);
             signal    = AllocSignal(-1);
-            if (signal == -1) { signal = FALLBACKSIGNAL; SetSignal(1 << FALLBACKSIGNAL, 0); }
+            if (signal == -1) { signal = FALLBACKSIGNAL; SetSignal(0L, 1L << FALLBACKSIGNAL); }
             wn.sigmask = 1 << signal;
             MINADDTAIL(&sem->waitlist, &wn.node);
         }
@@ -322,7 +322,7 @@ int SDL_SemWaitTimeout(SDL_sem *sem, Uint32 timeout)
             if (signal == -1) {
                 wn.task   = FindTask(NULL);
                 signal    = AllocSignal(-1);
-                if (signal == -1) { signal = FALLBACKSIGNAL; SetSignal(1 << FALLBACKSIGNAL, 0); }
+                if (signal == -1) { signal = FALLBACKSIGNAL; SetSignal(0L, 1L << FALLBACKSIGNAL); }
                 wn.sigmask = 1 << signal;
                 MINADDTAIL(&sem->waitlist, &wn.node);
             }
