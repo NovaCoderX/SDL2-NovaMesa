@@ -190,6 +190,16 @@ void SDL_SYS_WaitThread(SDL_Thread *thread)
         return;
     }
 
+    /* Always on: the done signal goes to the creating task, so waiting from
+       any other task hangs forever, and this is the only explanation there
+       will be. SDL_LogError, not SDL_LogWarn: the SYSTEM category only shows
+       ERROR and above by default, so a warning would be dropped. */
+    if (hdl->parentTask != FindTask(NULL)) {
+        SDL_LogError(SDL_LOG_CATEGORY_SYSTEM,
+                     "WaitThread: waiting for thread '%s' from a different task to the one that created it, this will hang\n",
+                     thread->name ? thread->name : "(unnamed)");
+    }
+
     SDL_LogDebug(SDL_LOG_CATEGORY_SYSTEM, "Waiting for thread '%s' (signal bit %d)\n",
             thread->name, (int)hdl->doneSigBit);
 
