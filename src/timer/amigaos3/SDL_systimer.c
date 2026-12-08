@@ -71,6 +71,7 @@ void SDL_TicksInit(void)
     if (!OS3_OpenTimerReq(0, UNIT_VBLANK) ||
         !OS3_OpenTimerReq(1, UNIT_MICROHZ)) {
         SDL_SetError("Could not open timer.device");
+        SDL_TicksQuit(); /* free whatever did open, so a retry doesn't leak */
         return;
     }
 
@@ -116,6 +117,7 @@ Uint64 SDL_GetTicks64(void)
     Uint64 delta;
 
     if (!started) SDL_TicksInit();
+    if (!started) return 0;  /* timer.device unavailable: no TimerBase */
 
     ReadEClock(&now);
     delta = EClockToU64(&now) - EClockToU64(&startClock);
@@ -127,6 +129,9 @@ Uint64 SDL_GetPerformanceCounter(void)
 {
     struct EClockVal now;
 
+    if (!started) SDL_TicksInit();
+    if (!started) return 0;  /* timer.device unavailable: no TimerBase */
+
     ReadEClock(&now);
 
     return EClockToU64(&now);
@@ -134,15 +139,17 @@ Uint64 SDL_GetPerformanceCounter(void)
 
 Uint64 SDL_GetPerformanceFrequency(void)
 {
+    if (!started) SDL_TicksInit();
+
     return (Uint64)eclockFreq;
 }
 
-void SDL_Delay(Uint32 ms)
+/* Slow path, only used if timer.device couldn't be opened by SDL_TicksInit()
+   (or SDL_Delay is called after SDL_Quit), so there is no shared request. */
+static void OS3_SlowDelay(Uint32 ms)
 {
     struct MsgPort     *port;
     struct timerequest *req;
-
-    if (ms == 0) return;
 
     port = CreateMsgPort();
     if (!port) return;
@@ -159,6 +166,49 @@ void SDL_Delay(Uint32 ms)
         DeleteIORequest((struct IORequest *)req);
     }
     DeleteMsgPort(port);
+}
+
+void SDL_Delay(Uint32 ms)
+{
+    struct MsgPort     port;
+    struct timerequest req;
+    BYTE               sigBit;
+
+    if (ms == 0) return;
+
+    /* Fast path: borrow the device/unit of the UNIT_MICROHZ request opened once
+       in SDL_TicksInit(), with a reply port and signal bit private to the
+       calling task. Nothing is opened or allocated beyond one signal bit, and
+       it is safe to call from any SDL thread (same scheme as mywaitinit() in
+       SDL_syssem.c). */
+    if (!timerReq[1] || (sigBit = AllocSignal(-1)) == -1) {
+        OS3_SlowDelay(ms);
+        return;
+    }
+
+    port.mp_Node.ln_Type        = NT_MSGPORT;
+    port.mp_Node.ln_Pri         = 0;
+    port.mp_Node.ln_Name        = NULL;
+    port.mp_Flags               = PA_SIGNAL;
+    port.mp_SigBit              = (UBYTE)sigBit;
+    port.mp_SigTask             = FindTask(NULL);
+    port.mp_MsgList.lh_Head     = (struct Node *)&port.mp_MsgList.lh_Tail;
+    port.mp_MsgList.lh_Tail     = NULL;
+    port.mp_MsgList.lh_TailPred = (struct Node *)&port.mp_MsgList.lh_Head;
+
+    req.tr_node.io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+    req.tr_node.io_Message.mn_ReplyPort    = &port;
+    req.tr_node.io_Message.mn_Length       = sizeof(req);
+    req.tr_node.io_Device                  = timerReq[1]->tr_node.io_Device;
+    req.tr_node.io_Unit                    = timerReq[1]->tr_node.io_Unit;
+    req.tr_node.io_Command                 = TR_ADDREQUEST;
+    req.tr_node.io_Flags                   = 0;
+    req.tr_time.tv_secs                    = ms / 1000;
+    req.tr_time.tv_micro                   = (ms % 1000) * 1000;
+
+    DoIO((struct IORequest *)&req);
+
+    FreeSignal(sigBit);
 }
 
 #endif /* SDL_TIMER_AMIGAOS3 */
